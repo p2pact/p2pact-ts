@@ -26,7 +26,11 @@ export const ackDelay = 40;
 const cwndStart = 32;
 const cwndMin = 32;
 const cwndMax = 4096;
-const gotMax = 8192;
+/** gotMax is how far past the first gap a part may be: the receiver drops parts at recvAck+gotMax
+ * and beyond, the sender keeps new parts below its lowest unacked+gotMax. (A bound on the number
+ * of parts held would drop the very part the gap waits for once that many arrived above it, and
+ * delivery would stop for good.) */
+export const gotMax = 8192;
 export const msgMax = 16 << 20;
 
 /** StreamId names a stream: 0 is the ordered default, others are up to 64 bits (a chat's is the
@@ -236,7 +240,7 @@ export class Stream {
       retry = true;
       p.timer = p.sent !== 0; // not taken as lost by an ack: the timer ran out
       this.lost(now);
-    } else if (this.queue.length > 0 && this.canSend()) {
+    } else if (this.queue.length > 0 && this.canSend() && (lowest === 0 || this.queue[0].seq - lowest < gotMax)) {
       p = this.queue.shift()!;
       this.inflight.set(p.seq, p);
       this.inflightBytes += p.data.length;
@@ -381,7 +385,7 @@ export class Stream {
     const seq = Number(seq64);
     if (this.ackDue === 0) this.ackDue = now + ackDelay;
     if (++this.unacked >= 2 || seq !== this.recvAck) this.ackDue = now;
-    if (seq < this.recvAck || this.got.has(seq) || this.got.size >= gotMax) return;
+    if (seq < this.recvAck || this.got.has(seq) || seq - this.recvAck >= gotMax) return;
     r.data = b.slice(pos);
     this.got.set(seq, r);
     while (this.got.has(this.recvAck)) this.recvAck++;
