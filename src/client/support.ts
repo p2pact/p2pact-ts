@@ -90,6 +90,20 @@ export const strings = (m: JsonMap, k: string): string[] => (asList(m[k]) ?? [])
 /** The object at `_meta.p2pact` of an ACP object (chat spec §8). */
 export const p2pactMeta = (m: JsonMap): JsonMap => obj(obj(m, "_meta") ?? {}, "p2pact") ?? {};
 
+const isPlainMap = (v: unknown): v is JsonMap => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** mergeMeta deep-merges `over` into a copy of `base`: plain objects merge key by key, other values of
+ * `over` replace, `undefined` values of `over` are skipped (they would drop what `base` has). */
+export function mergeMeta(base: JsonMap, over: JsonMap): JsonMap {
+  const out: JsonMap = { ...base };
+  for (const [k, v] of Object.entries(over)) {
+    if (v === undefined) continue;
+    const cur = out[k];
+    out[k] = isPlainMap(v) && isPlainMap(cur) ? mergeMeta(cur, v) : v;
+  }
+  return out;
+}
+
 /** normalize makes a decoded CBOR value into a JSON tree: byte strings become base64 text, map
  * keys strings, big integers numbers. */
 export function normalize(v: CborValue): unknown {

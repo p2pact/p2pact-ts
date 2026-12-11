@@ -60,7 +60,8 @@
   "scripts": {
     "build": "tsc -p . && node scripts/build-browser.mjs",
     "test": "tsc -p . && node --test dist/test/",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "prepare": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

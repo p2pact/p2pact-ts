@@ -7,7 +7,7 @@ import {
 } from "../src/client/index.js";
 import { typed } from "../src/client/errors.js";
 import { P2PACTError } from "../src/index.js";
-import { str } from "../src/client/support.js";
+import { mergeMeta, str } from "../src/client/support.js";
 import { Fixtures, Harness } from "./client-util.js";
 
 /** run starts a harness, runs the body and closes everything. */
@@ -352,3 +352,24 @@ test("JSON-RPC errors are RpcErrors", () => run(async (h) => {
   h.engine.overrides.set("1:session/list", () => ({ jsonrpc: "2.0", error: { code: -32601, message: "nope", data: "d" } }));
   await assert.rejects(chat.listSessions(), (e: unknown) => e instanceof RpcError && e.isMethodNotFound && e.message === "nope" && e.data === "d");
 }));
+
+test("new session: effort and meta are merged into _meta, existing keys kept", () => run(async (h) => {
+  const chat = (await h.connect()).chat;
+  await chat.newSession("/w/app", { agent: "codex", effort: "high", mid: "n2", meta: { p2pact: { model: "gpt-5", mid: "n9" }, nomad: { projects: ["a"] }, other: { x: 1 } } });
+  assert.deepEqual(h.sent(1, "session/new")._meta, {
+    p2pact: { agent: "codex", mid: "n2", model: "gpt-5", effort: "high" },
+    nomad: { projects: ["a"] },
+    other: { x: 1 },
+  });
+
+  // without mid, the one in meta.p2pact is used; no effort is sent when none is given
+  await chat.newSession("/w/app", { meta: { p2pact: { mid: "n9" } } });
+  assert.deepEqual(h.sent(1, "session/new")._meta, { p2pact: { mid: "n9" } });
+}));
+
+test("mergeMeta: deep merge, undefined skipped, arrays replaced, base not mutated", () => {
+  assert.deepEqual(mergeMeta({ a: { b: 1, c: 2 }, d: [1, 2] }, { a: { c: 3, e: undefined }, d: [9] }), { a: { b: 1, c: 3 }, d: [9] });
+  const base = { a: { b: 1 } };
+  mergeMeta(base, { a: { b: 2 } });
+  assert.deepEqual(base, { a: { b: 1 } });
+});

@@ -12,7 +12,7 @@ import {
 import type { Computer } from "./client.js";
 import { FailedError, RpcError } from "./errors.js";
 import { Tools } from "./names.js";
-import { afterEvents, asMap, deferred, bool, Events, normalize, num, obj, objs, p2pactMeta, str, streamOf, strings, wire, type JsonMap } from "./support.js";
+import { afterEvents, asMap, deferred, bool, Events, mergeMeta, normalize, num, obj, objs, p2pactMeta, str, streamOf, strings, wire, type JsonMap } from "./support.js";
 
 /**
  * ChatClient is tool 1 `p2pact.chat` of one computer. Methods that read need level 1 on the
@@ -109,11 +109,15 @@ export class ChatClient {
   }
 
   /** newSession is `session/new`. `agent` is one of `info.agents` (default: the first), `model`
-   * one of the agent's models, `text` the first task (sent at once), `perms` "skip" or "ask".
-   * `mid` makes a repeat after a restart harmless. */
-  async newSession(cwd: string, opts: { agent?: string; model?: string; text?: string; perms?: string; mid?: string } = {}): Promise<NewSession> {
-    const meta = { agent: opts.agent, mid: opts.mid ?? newMid(), model: opts.model, text: opts.text, perms: opts.perms };
-    const r = await this.call("session/new", { cwd, mcpServers: [], _meta: { p2pact: meta } });
+   * one of the agent's models, `effort` the reasoning level the agent takes, `text` the first task
+   * (sent at once), `perms` "skip" or "ask". `mid` makes a repeat after a restart harmless.
+   * `meta` is merged deeply into the request's `_meta` (its other keys stay); the fields above win
+   * over `meta.p2pact` where they are given. */
+  async newSession(cwd: string, opts: { agent?: string; model?: string; effort?: string; text?: string; perms?: string; mid?: string; meta?: JsonMap } = {}): Promise<NewSession> {
+    const midFromMeta = str(obj(opts.meta ?? {}, "p2pact") ?? {}, "mid");
+    const p2pact = { agent: opts.agent, mid: opts.mid ?? midFromMeta ?? newMid(), model: opts.model, effort: opts.effort, text: opts.text, perms: opts.perms };
+    const _meta = mergeMeta(opts.meta ?? {}, { p2pact });
+    const r = await this.call("session/new", { cwd, mcpServers: [], _meta });
     const sessionId = str(r, "sessionId");
     if (!sessionId) throw new FailedError("no sessionId in the answer");
     return { sessionId, raw: r };
