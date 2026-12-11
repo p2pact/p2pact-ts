@@ -1,6 +1,6 @@
 // The Noise Protocol Framework, just what P2PACT uses: Noise_IK and Noise_XXpsk2 with
 // 25519, ChaChaPoly and BLAKE2s (spec §2, §4.2).
-import { blake2s, hmac, open, seal, x25519, x25519Keypair, type KeyPair } from "./crypto.js";
+import { blake2s, hmac, open, seal, x25519, x25519Keypair, type KeyPair, type StaticKey } from "./crypto.js";
 
 const SUITE = "25519_ChaChaPoly_BLAKE2s";
 
@@ -99,7 +99,8 @@ export interface HandshakeConfig {
   pattern: "IK" | "XXpsk2";
   initiator: boolean;
   prologue: Uint8Array;
-  s: KeyPair;
+  /** our static key: its private half may be unextractable, so its DH is async */
+  s: StaticKey;
   rs?: Uint8Array; // the responder's static key, known in advance (IK initiator)
   psk?: Uint8Array;
 }
@@ -125,11 +126,17 @@ export class Handshake {
     if (p.pre === "rs") this.ss.mixHash(cfg.initiator ? cfg.rs! : cfg.s.public);
   }
 
-  private dh(a: KeyPair, b: Uint8Array) {
+  /** dhE: DH with the ephemeral key (bytes, sync) */
+  private dhE(a: KeyPair, b: Uint8Array) {
     this.ss.mixKey(x25519(a.private, b));
   }
 
-  private token(t: Token, write: boolean, out: Uint8Array[], input: { b: Uint8Array; pos: number }) {
+  /** dhS: DH with the static key, which may be a non-extractable WebCrypto key (async) */
+  private async dhS(a: StaticKey, b: Uint8Array) {
+    this.ss.mixKey(await a.dh(b));
+  }
+
+  private async token(t: Token, write: boolean, out: Uint8Array[], input: { b: Uint8Array; pos: number }): Promise<void> {
     const init = this.cfg.initiator;
     switch (t) {
       case "e":
@@ -156,13 +163,13 @@ export class Handshake {
         }
         return;
       case "ee":
-        return this.dh(this.e!, this.re!);
+        return this.dhE(this.e!, this.re!);
       case "es":
-        return init ? this.dh(this.e!, this.rs!) : this.dh(this.cfg.s, this.re!);
+        return init ? this.dhE(this.e!, this.rs!) : this.dhS(this.cfg.s, this.re!);
       case "se":
-        return init ? this.dh(this.cfg.s, this.re!) : this.dh(this.e!, this.rs!);
+        return init ? this.dhS(this.cfg.s, this.re!) : this.dhE(this.e!, this.rs!);
       case "ss":
-        return this.dh(this.cfg.s, this.rs!);
+        return this.dhS(this.cfg.s, this.rs!);
       case "psk":
         return this.ss.mixKeyAndHash(this.cfg.psk!);
     }
@@ -173,17 +180,17 @@ export class Handshake {
     if (this.i === this.msgs.length) this.ciphers = this.ss.split();
   }
 
-  writeMessage(payload: Uint8Array = new Uint8Array(0)): Uint8Array {
+  async writeMessage(payload: Uint8Array = new Uint8Array(0)): Promise<Uint8Array> {
     const out: Uint8Array[] = [];
-    for (const t of this.msgs[this.i]) this.token(t, true, out, { b: new Uint8Array(0), pos: 0 });
+    for (const t of this.msgs[this.i]) await this.token(t, true, out, { b: new Uint8Array(0), pos: 0 });
     out.push(this.ss.encryptAndHash(payload));
     this.finish();
     return concat(...out);
   }
 
-  readMessage(msg: Uint8Array): Uint8Array {
+  async readMessage(msg: Uint8Array): Promise<Uint8Array> {
     const input = { b: msg, pos: 0 };
-    for (const t of this.msgs[this.i]) this.token(t, false, [], input);
+    for (const t of this.msgs[this.i]) await this.token(t, false, [], input);
     const payload = this.ss.decryptAndHash(msg.subarray(input.pos));
     this.finish();
     return payload;

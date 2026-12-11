@@ -112,3 +112,26 @@ export function address(pub: Uint8Array): string {
   if (bits > 0) out += B32[(v << (5 - bits)) & 31];
   return out;
 }
+
+/** StaticKey is a device's long-term X25519 key as the handshake sees it: the public half and a
+ * Diffie-Hellman that never hands the private half out. A browser keeps it as a non-extractable
+ * WebCrypto key (webkeys.ts); Node and the fallback keep the bytes (softKey). */
+export interface StaticKey {
+  readonly public: Uint8Array;
+  dh(pub: Uint8Array): Promise<Uint8Array>;
+}
+
+/** Signer is the long-term Ed25519 key the same way. */
+export interface Signer {
+  readonly public: Uint8Array;
+  sign(msg: Uint8Array): Promise<Uint8Array>;
+}
+
+/** softKey is a StaticKey over raw bytes (a file's key, ephemeral use, the fallback path). */
+export function softKey(kp: KeyPair): StaticKey {
+  return { public: kp.public, dh: async (pub) => x25519(kp.private, pub) };
+}
+
+export function softSigner(kp: KeyPair): Signer {
+  return { public: kp.public, sign: async (msg) => ed25519Sign(kp.private, msg) };
+}

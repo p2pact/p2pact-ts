@@ -4,7 +4,7 @@ import { fromBase64, hex, toBase64, toBase64Url } from "./bytes.js";
 import { decode, encode, type CborValue } from "./cbor.js";
 import { readText, writeText, type Storage } from "./storage.js";
 import { cleanGrants, defaultGrants, type Grant } from "./grants.js";
-import { address, ed25519Keypair, mac, randomBytes, x25519, x25519Keypair, type KeyPair } from "./crypto.js";
+import { address, ed25519Keypair, mac, randomBytes, softKey, softSigner, x25519Keypair, type KeyPair, type Signer, type StaticKey } from "./crypto.js";
 
 export const Prologue = "p2pact/1";
 const invitePrefix = "p2pact1.";
@@ -12,16 +12,28 @@ const invitePrefix = "p2pact1.";
 const b64 = toBase64;
 const unb64 = fromBase64;
 
+
+/** Identity is a device's long-term keys. `key` (X25519) and `sign` (Ed25519) expose the public
+ * half and the operations; the private halves are bytes only in `Identity.load` (Node, files,
+ * Go-compatible) and in the fallback; in a browser they are non-extractable WebCrypto keys
+ * (webkeys.ts), so reading the database does not give the identity away. */
 export class Identity {
-  constructor(readonly key: KeyPair, readonly sign: KeyPair) {}
+  /** protection: where the private halves live — "bytes" (a file or the noble fallback) or
+   * "webcrypto" (non-extractable keys, never readable) */
+  constructor(readonly key: StaticKey, readonly sign: Signer, readonly protection: "bytes" | "webcrypto" = "bytes") {}
 
   get addr(): string {
     return address(this.key.public);
   }
 
   /** shared derives a pair secret with pub without pairing (devices known from the family book). */
-  shared(pub: Uint8Array, label: string): Uint8Array {
-    return mac(x25519(this.key.private, pub), label);
+  async shared(pub: Uint8Array, label: string): Promise<Uint8Array> {
+    return mac(await this.key.dh(pub), label);
+  }
+
+  /** fromBytes makes an identity over raw private keys. */
+  static fromBytes(key: KeyPair, signSeed: Uint8Array): Identity {
+    return new Identity(softKey(key), softSigner(ed25519Keypair(signSeed)));
   }
 
   /** load reads net-key.json, creating keys when missing. */
@@ -44,8 +56,7 @@ export class Identity {
       changed = true;
     }
     if (changed) writeText(st, "net-key.json", JSON.stringify(f));
-    const key = x25519Keypair(unb64(f.private));
-    return new Identity(key, ed25519Keypair(unb64(f.sign)));
+    return Identity.fromBytes(x25519Keypair(unb64(f.private)), unb64(f.sign));
   }
 }
 

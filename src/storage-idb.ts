@@ -4,6 +4,8 @@
 import { MemoryStorage } from "./storage.js";
 
 const STORE = "files";
+// CryptoKey objects (non-extractable keys, webkeys.ts) cannot be turned into bytes: their own store
+const KEYS = "keys";
 
 function wrap<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -23,8 +25,10 @@ export class IdbStorage extends MemoryStorage {
   /** open opens (or creates) the database `name` and loads what it holds. idb defaults to the
    * global indexedDB. */
   static async open(name: string, idb: IDBFactory = globalThis.indexedDB): Promise<IdbStorage> {
-    const req = idb.open(name, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+    const req = idb.open(name, 2);
+    req.onupgradeneeded = () => {
+      for (const n of [STORE, KEYS]) if (!req.result.objectStoreNames.contains(n)) req.result.createObjectStore(n);
+    };
     const db = await wrap(req);
     const s = new IdbStorage(db);
     const tx = db.transaction(STORE, "readonly");
@@ -58,6 +62,23 @@ export class IdbStorage extends MemoryStorage {
   override remove(name: string): void {
     super.remove(name);
     this.put((s) => s.delete(name));
+  }
+
+  /** getObject reads a stored object (a CryptoKey, a record of them) by name. */
+  async getObject(name: string): Promise<unknown> {
+    await this.pending;
+    return wrap(this.db.transaction(KEYS, "readonly").objectStore(KEYS).get(name));
+  }
+
+  /** putObject stores an object by structured clone; it resolves when durable. */
+  async putObject(name: string, value: unknown): Promise<void> {
+    await this.pending;
+    const tx = this.db.transaction(KEYS, "readwrite");
+    tx.objectStore(KEYS).put(value, name);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
   }
 
   /** flush resolves when every write so far is in the database; it rejects if one failed. */

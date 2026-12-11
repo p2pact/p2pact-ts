@@ -56,7 +56,7 @@ test("a node on IdbStorage keeps its identity and its known devices over a resta
   const mac = new Node(new MemoryStorage(), "Mac", { codec: zlibCodec });
   const inv = Invite.parse(mac.invite(60_000).toString());
   // pair without a road: befriend, as devices known from the family book are
-  a.befriend({ addr: mac.id.addr, key: mac.id.key.public, name: "Mac", pairSecret: new Uint8Array(32), hints: {}, added: 0 });
+  await a.befriend({ addr: mac.id.addr, key: mac.id.key.public, name: "Mac", pairSecret: new Uint8Array(32), hints: {}, added: 0 });
   assert.ok(inv);
   await s1.flush();
   s1.close();

@@ -9,9 +9,9 @@ import { close, echo, eventually, node, pair, tmp } from "./util.js";
 
 const pInit = 1;
 
-const friends = (p: Node, q: Node, udp?: string[]) => {
-  p.befriend({ addr: q.id.addr, key: q.id.key.public, name: q.name, pairSecret: new Uint8Array(32), hints: { udp }, added: 0 });
-  q.befriend({ addr: p.id.addr, key: p.id.key.public, name: p.name, pairSecret: new Uint8Array(32), hints: { udp }, added: 0 });
+const friends = async (p: Node, q: Node, udp?: string[]) => {
+  await p.befriend({ addr: q.id.addr, key: q.id.key.public, name: q.name, pairSecret: new Uint8Array(32), hints: { udp }, added: 0 });
+  await q.befriend({ addr: p.id.addr, key: p.id.key.public, name: p.name, pairSecret: new Uint8Array(32), hints: { udp }, added: 0 });
 };
 
 /** threeNodes: A and B trust each other but cannot reach each other — they know only a dead
@@ -22,7 +22,7 @@ async function threeNodes(): Promise<[Node, Node, Node]> {
   b.setAdvertise({});
   await pair(x, a);
   await pair(x, b);
-  friends(a, b, ["127.0.0.1:1"]);
+  await friends(a, b, ["127.0.0.1:1"]);
   return [a, x, b];
 }
 
@@ -183,8 +183,8 @@ test("forward one hop", async () => {
     await pair(y, b);
     await pair(x, a);
     x.setAdvertise({}); // Y and A know where X is; B never learns it
-    friends(x, b);
-    friends(a, b);
+    await friends(x, b);
+    await friends(a, b);
     y.allowForward(x.id.addr, b.id.addr, true);
     await echo(x, b, new TextEncoder().encode("X to B through Y"));
     x.allowForward(a.id.addr, b.id.addr, true);

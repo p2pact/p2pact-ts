@@ -11,6 +11,7 @@ import { Node, type NodeOptions } from "./node.js";
 import type { WebSocketCtor } from "./relay-ws.js";
 import { IdbStorage } from "./storage-idb.js";
 import type { Storage } from "./storage.js";
+import { loadWebIdentity, loadWrapKey, SealedStorage } from "./webkeys.js";
 
 export { Node, KindUnknown, KindComputer, KindClient, KindPlugin, later, Later, P2PACTError, ErrNoMethod, ErrBadArgs, ErrNotFound, ErrForbidden, ErrFailed, ErrNotDelivered } from "./node.js";
 export type { Handler, LevelHandler, ToolHandler, NodeOptions } from "./node.js";
@@ -26,6 +27,8 @@ export { WsRelayRoad, type WebSocketCtor, type WebSocketLike } from "./relay-ws.
 export { AttachedRoad, MaxRoadPacket, DefaultAppRate, type AppRoad, type AppRoadConfig } from "./approad.js";
 export { MemoryStorage, type Storage } from "./storage.js";
 export { IdbStorage } from "./storage-idb.js";
+export { webCurves, loadWebIdentity, SealedStorage } from "./webkeys.js";
+export { Identity } from "./store.js";
 export { P2pactClient, Computer, DEFAULT_WANTS, Tools } from "./client/client.js";
 export type { ClientConfig, ComputerEvent, ConnectionState, ToolEvent } from "./client/client.js";
 export { ChatClient } from "./client/chat.js";
@@ -59,8 +62,17 @@ export interface BrowserNodeOptions {
 
 /** createBrowserNode opens the storage, loads the zstd decoder and makes a started node. */
 export async function createBrowserNode(o: BrowserNodeOptions): Promise<Node> {
-  const storage = o.storage ?? (await IdbStorage.open(o.db ?? "p2pact"));
-  const opts: NodeOptions = { codec: await WasmCodec.load(zstdWasm), WebSocket: o.WebSocket };
+  const base = o.storage ?? (await IdbStorage.open(o.db ?? "p2pact"));
+  let storage: Storage = base;
+  let identity: NodeOptions["identity"];
+  if (base instanceof IdbStorage) {
+    // the keys are non-extractable WebCrypto keys, the pair secrets are sealed with another one;
+    // an old database is moved over once (same address). Without WebCrypto X25519/Ed25519 the
+    // bytes stay as before (node.id.protection === "bytes"), but the pair secrets are sealed.
+    identity = await loadWebIdentity(base, base);
+    storage = await SealedStorage.open(base, await loadWrapKey(base), ["net-peers.json"]);
+  }
+  const opts: NodeOptions = { codec: await WasmCodec.load(zstdWasm), WebSocket: o.WebSocket, identity };
   const node = new Node(storage, o.name, opts);
   if (o.kind !== undefined) node.kind = o.kind;
   if (!has(node.dictIds(""), dictId(commonDict))) node.addDict(commonDict);

@@ -214,6 +214,9 @@ export interface NodeOptions {
   learner?: (dicts: DictStore, onDict: (d: Dict) => void) => DictLearner;
   /** WebSocket constructor for the relay (default: the global one) */
   WebSocket?: WebSocketCtor;
+  /** the device's keys, when they are not in storage as bytes (a browser: non-extractable
+   * WebCrypto keys, webkeys.ts loadWebIdentity). Default: Identity.load(storage), net-key.json. */
+  identity?: Identity;
 }
 
 export class Node {
@@ -287,6 +290,7 @@ export class Node {
   private dicts: DictStore;
   private learner?: DictLearner;
   private timers: ReturnType<typeof setInterval>[] = [];
+  private hsChain: Promise<void> = Promise.resolve();
   private woken = false;
   private closed = false;
   private hintsSent: Uint8Array | null = null; // our addresses as last announced (reannounce)
@@ -295,7 +299,7 @@ export class Node {
 
   /** storage keeps the keys, the known devices and the dictionaries (FileStorage, IdbStorage). */
   constructor(storage: Storage, readonly name: string, opts: NodeOptions = {}) {
-    this.id = Identity.load(storage);
+    this.id = opts.identity ?? Identity.load(storage);
     this.trust = new Trust(storage);
     this.dicts = new DictStore(storage);
     this.dicts.listedBy = (d) => has(this.peers.get(d.peer)?.dicts ?? [], d.id);
@@ -680,7 +684,7 @@ export class Node {
     for (;;) {
       this.hs.delete(local);
       const hs = new Handshake({ pattern: "XXpsk2", initiator: true, prologue, s: this.id.key, psk: inv.secret });
-      const msg1 = hs.writeMessage();
+      const msg1 = await hs.writeMessage();
       local = this.newIndex();
       const done = new Promise<void>((resolve, reject) => {
         this.hs.set(local, { pair: true, hs, invite: inv, done: { resolve, reject }, at: Date.now(), early: [], wants });
@@ -712,16 +716,20 @@ export class Node {
   }
 
   /** befriend adds a device known from the family book, without pairing. */
-  befriend(p: Peer) {
+  befriend(p: Peer): Promise<void> {
     if (p.kind === KindPlugin) throw new Error("a plugin is never in the family");
     if (p.key.length !== 32 || address(p.key) !== p.addr) throw new Error("key does not match address");
     const old = this.trust.get(p.addr);
     if (old) {
       this.trust.put({ ...old, name: p.name, signKey: p.signKey, os: p.os, kind: p.kind ? p.kind : old.kind });
-      return;
+      return Promise.resolve();
     }
-    this.trust.put({ ...p, pairSecret: this.id.shared(p.key, "family-pair") });
-    this.joinPairRelay(this.trust.get(p.addr)!);
+    // the checks above throw at once; the pair secret needs a (possibly WebCrypto) DH
+    return this.id.shared(p.key, "family-pair").then((pairSecret) => {
+      if (this.trust.get(p.addr)) return;
+      this.trust.put({ ...p, pairSecret });
+      this.joinPairRelay(this.trust.get(p.addr)!);
+    });
   }
 
   /** forget drops a known device; our conversation's dictionaries and history go too. */
@@ -1046,15 +1054,15 @@ export class Node {
         case pData:
           return this.onData(now, pkt, from);
         case pInit:
-          return this.onInit(now, pkt, from);
+          return this.serial(() => this.onInit(now, pkt, from));
         case pResp:
-          return this.onResp(now, pkt, from);
+          return this.serial(() => this.onResp(now, pkt, from));
         case pPair1:
-          return this.onPair1(now, pkt, from);
+          return this.serial(() => this.onPair1(now, pkt, from));
         case pPair2:
-          return this.onPair2(now, pkt, from);
+          return this.serial(() => this.onPair2(now, pkt, from));
         case pPair3:
-          return this.onPair3(now, pkt, from);
+          return this.serial(() => this.onPair3(now, pkt, from));
         case pReset: {
           const idx = u32(pkt, 1);
           for (const s of [...this.sessions.values()]) {
@@ -1068,6 +1076,13 @@ export class Node {
     } catch {
       /* a malformed packet is dropped */
     }
+  }
+
+  /** serial runs the handshake steps one after another: their DH may be async (a WebCrypto key),
+   * and the packets of a handshake must not overtake each other. A step that throws is a
+   * malformed packet: dropped. */
+  private serial(f: () => Promise<void>) {
+    this.hsChain = this.hsChain.then(f).catch(() => {});
   }
 
   private onData(now: number, pkt: Uint8Array, from: Endpoint) {
@@ -1104,9 +1119,9 @@ export class Node {
     if (ps.st.ackDue !== 0 && now >= ps.st.ackDue) this.wake();
   }
 
-  private onInit(now: number, pkt: Uint8Array, from: Endpoint) {
+  private async onInit(now: number, pkt: Uint8Array, from: Endpoint) {
     const hs = new Handshake({ pattern: "IK", initiator: false, prologue, s: this.id.key });
-    const payload = hs.readMessage(pkt.subarray(5));
+    const payload = await hs.readMessage(pkt.subarray(5));
     if (payload.length < 12) return;
     const peer = address(hs.rs!);
     const known = this.trust.get(peer);
@@ -1118,7 +1133,7 @@ export class Node {
     if (ts <= ps.lastTS || age > tsSkew || age < -tsSkew) return; // replay
     ps.lastTS = ts;
     const local = this.newIndex();
-    const resp = hs.writeMessage(be32(this.boot));
+    const resp = await hs.writeMessage(be32(this.boot));
     const [c1, c2] = hs.ciphers!;
     const s: Session = { peer, local, remote: u32(pkt, 1), send: c2, recv: c1, sendN: 0, win: new Window(), lastRecv: now };
     this.sessions.set(local, s);
@@ -1134,12 +1149,12 @@ export class Node {
     this.sendInfo(peer);
   }
 
-  private onResp(now: number, pkt: Uint8Array, from: Endpoint) {
+  private async onResp(now: number, pkt: Uint8Array, from: Endpoint) {
     if (pkt.length < 9) return;
     const local = u32(pkt, 1);
     const h = this.hs.get(local);
     if (!h || h.pair) return;
-    const payload = h.hs.readMessage(pkt.subarray(9));
+    const payload = await h.hs.readMessage(pkt.subarray(9));
     if (payload.length < 4 || !h.hs.ciphers) return;
     this.hs.delete(local);
     const [c1, c2] = h.hs.ciphers;
@@ -1155,27 +1170,27 @@ export class Node {
     for (const e of h.early) this.onData(now, e.pkt, e.from);
   }
 
-  private onPair1(now: number, pkt: Uint8Array, from: Endpoint) {
+  private async onPair1(now: number, pkt: Uint8Array, from: Endpoint) {
     if (pkt.length < 21) return;
     const inv = this.invites.get(hex(pkt.subarray(1, 17)));
     if (!inv || now > inv.exp.getTime()) return;
     const hs = new Handshake({ pattern: "XXpsk2", initiator: false, prologue, s: this.id.key, psk: inv.secret });
-    hs.readMessage(pkt.subarray(21));
-    const msg2 = hs.writeMessage(this.pairPayload());
+    await hs.readMessage(pkt.subarray(21));
+    const msg2 = await hs.writeMessage(this.pairPayload());
     const local = this.newIndex();
     const remoteIdx = u32(pkt, 17);
     this.hs.set(local, { pair: true, hs, invite: inv, at: now, remoteIdx, early: [] });
     from.road.send(from.addr, concat(Uint8Array.of(pPair2), be32(remoteIdx), be32(local), msg2));
   }
 
-  private onPair2(now: number, pkt: Uint8Array, from: Endpoint) {
+  private async onPair2(now: number, pkt: Uint8Array, from: Endpoint) {
     if (pkt.length < 9) return;
     const local = u32(pkt, 1);
     const h = this.hs.get(local);
     if (!h || !h.pair || !h.done) return;
     let payload: Uint8Array;
     try {
-      payload = h.hs.readMessage(pkt.subarray(9));
+      payload = await h.hs.readMessage(pkt.subarray(9));
     } catch {
       return; // wrong secret or a stranger
     }
@@ -1186,7 +1201,7 @@ export class Node {
       return;
     }
     const pp = parsePair(payload);
-    const msg3 = h.hs.writeMessage(this.pairPayload(h.wants));
+    const msg3 = await h.hs.writeMessage(this.pairPayload(h.wants));
     const [c1, c2] = h.hs.ciphers!;
     this.hs.delete(local);
     const peer = address(inv.key);
@@ -1211,11 +1226,11 @@ export class Node {
     h.done.resolve();
   }
 
-  private onPair3(now: number, pkt: Uint8Array, from: Endpoint) {
+  private async onPair3(now: number, pkt: Uint8Array, from: Endpoint) {
     const local = u32(pkt, 1);
     const h = this.hs.get(local);
     if (!h || !h.pair || h.done) return;
-    const payload = h.hs.readMessage(pkt.subarray(5));
+    const payload = await h.hs.readMessage(pkt.subarray(5));
     if (!h.hs.ciphers) return;
     const [c1, c2] = h.hs.ciphers;
     const inv = h.invite!;
@@ -1526,14 +1541,18 @@ export class Node {
     const hs = new Handshake({ pattern: "IK", initiator: true, prologue, s: this.id.key, rs: p.key });
     const ts = new Uint8Array(8);
     new DataView(ts.buffer).setBigUint64(0, BigInt(now) * 1_000_000n);
-    const msg1 = hs.writeMessage(concat(ts, be32(this.boot), first ?? new Uint8Array(0)));
-    const local = this.newIndex();
-    this.hs.set(local, { pair: false, hs, peer, at: now, early: [] });
-    const pkt = concat(Uint8Array.of(pInit), be32(local), msg1);
-    for (const e of this.candidates(peer, ps, now, true)) {
-      e.ep.road.send(e.ep.addr, pkt);
-      e.lastSend = now;
-    }
+    const body = concat(ts, be32(this.boot), first ?? new Uint8Array(0));
+    // the DH with our static key may be async (WebCrypto): the start goes out when it is done
+    void hs.writeMessage(body).then((msg1) => {
+      if (this.closed) return;
+      const local = this.newIndex();
+      this.hs.set(local, { pair: false, hs, peer, at: now, early: [] });
+      const pkt = concat(Uint8Array.of(pInit), be32(local), msg1);
+      for (const e of this.candidates(peer, ps, now, true)) {
+        e.ep.road.send(e.ep.addr, pkt);
+        e.lastSend = now;
+      }
+    }, () => {});
   }
 
   private wake() {
