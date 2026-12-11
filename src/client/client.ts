@@ -11,6 +11,7 @@ import { FleetClient } from "./fleet.js";
 import { DEFAULT_WANTS, Tools } from "./names.js";
 import { PluginsClient } from "./plugins.js";
 import { ScreenClient } from "./screen.js";
+import { TermClient } from "./term.js";
 import { asMap, deferred, Events, normalize, obj, str, withTimeout, wire, type JsonMap } from "./support.js";
 
 export { DEFAULT_WANTS, Tools };
@@ -198,6 +199,7 @@ export class P2pactClient {
     }
     if (tool === Tools.CHAT_NUMBER && ev === 1) c.chat.notified(args);
     else if (tool === Tools.FLEET_NUMBER && ev === 1) c.fleet.notified(args);
+    else if (this.isTerm(addr, tool)) { if (ev === 1) c.term.notified(args); }
     else if (tool === Tools.PLUGINS_NUMBER) {
       if (ev === 1) c.plugins.notified(args);
     }
@@ -205,6 +207,11 @@ export class P2pactClient {
       if (ev === 1) c.screen.notified(args);
     }
     else this.toolEvents.emit({ computer: c, tool: this.node.peerToolName(addr, tool), toolNumber: tool, event: ev, args });
+  }
+
+  /** Whether `tool` is the number the computer serves the terminal tool under (its fixed 5 or a former name). */
+  private isTerm(addr: string, tool: number): boolean {
+    return tool === Tools.TERM_NUMBER || this.node.resolveTool(addr, Tools.TERM)?.number === tool;
   }
 
   /** The number of our next notification on a stream: from 1 for each pair of devices and stream (fleet spec §1). @internal */
@@ -236,6 +243,7 @@ export class Computer {
   private fleet_?: FleetClient;
   private plugins_?: PluginsClient;
   private screen_?: ScreenClient;
+  private term_?: TermClient;
 
   /** @internal */
   constructor(readonly owner: P2pactClient, readonly id: string) {}
@@ -302,6 +310,10 @@ export class Computer {
     return (this.screen_ ??= new ScreenClient(this));
   }
 
+  get term(): TermClient {
+    return (this.term_ ??= new TermClient(this));
+  }
+
   /** whenOnline resolves when the computer's hello has come (at once, if it has). */
   whenOnline(): Promise<Computer> {
     return this.ready.promise;
@@ -315,6 +327,7 @@ export class Computer {
     this.fleet.reconnected();
     this.plugins_?.reconnected();
     this.screen_?.reconnected();
+    this.term_?.reconnected();
     this.ready.resolve(this);
     this.owner.computerEvents.emit({ type: "online", computer: this });
   }
@@ -334,6 +347,19 @@ export class Computer {
     const err = obj(msg, "error");
     if (err) throw new RpcError(typeof err.code === "number" ? err.code : RpcError.FAILED, str(err, "message") ?? "", err.data);
     return obj(msg, "result") ?? {};
+  }
+
+  /** rpcByName is {@link rpc} on a tool by name: the number is the one the computer serves it under (a former
+   * name of a tool of the spec too); it waits for the hello if it has not come. @internal */
+  async rpcByName(name: string, method: string, params?: JsonMap, stream: StreamId = 0): Promise<JsonMap> {
+    let n = this.node.resolveTool(this.id, name)?.number;
+    if (n === undefined || (!this.helloSeen && !this.node.peerHasTool(this.id, name))) {
+      const limit = this.owner.config.callTimeoutMs || 10_000;
+      await withTimeout(this.ready.promise, limit, "hello").catch(() => {});
+      n = this.node.resolveTool(this.id, name)?.number;
+    }
+    if (n === undefined) throw new NoMethodError(`the computer has no tool ${name}`);
+    return this.rpc(n, method, params, stream);
   }
 
   /** notify sends a JSON-RPC notification as the tool's `notify` event. @internal */

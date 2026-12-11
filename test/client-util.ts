@@ -26,6 +26,7 @@ export interface Seen {
 const CHAT_READ = new Set(["initialize", "session/list", "session/load", "_p2pact/older", "_p2pact/commands", "_p2pact/files",
   "_p2pact/history", "_p2pact/projects", "_p2pact/agents", "_p2pact/image", "_p2pact/diff"]);
 const FLEET_READ = new Set(["fleet/hello", "node/get", "session/list", "session/get", "session/messages", "fleet/watch", "fleet/unwatch"]);
+const TERM_READ = new Set(["term/list", "term/attach", "term/detach"]);
 const PLUGINS_READ = new Set(["plugins/list", "plugins/log", "plugins/grants", "plugins/watch", "plugins/unwatch"]);
 const SCREEN_READ = new Set(["screen/list", "screen/open", "screen/keyframe", "screen/close"]);
 
@@ -46,8 +47,12 @@ export class FakeEngine {
   readonly watchers: boolean[] = [];
   private numbers = new Map<string, number>();
 
-  static async start(): Promise<FakeEngine> {
+  /** A former name the terminal is served under instead of tool 5. */
+  termAlias?: string;
+
+  static async start(termAlias?: string): Promise<FakeEngine> {
     const e = new FakeEngine();
+    e.termAlias = termAlias;
     await e.node.listenUDP("127.0.0.1:0");
     e.node.kind = KindComputer;
     e.node.onWants = (_p, wants) => e.decide(wants);
@@ -65,6 +70,12 @@ export class FakeEngine {
     e.node.handleLevel(2, 1, (_p, level, args) => e.rpc(2, level, args, FLEET_READ));
     e.node.handleLevel(4, 1, (_p, level, args) => e.rpc(4, level, args, PLUGINS_READ));
     e.node.handleLevel(6, 1, (_p, level, args) => e.rpc(6, level, args, SCREEN_READ));
+    // the terminal: under its fixed number, or (termAlias) only under a former name
+    const termHandler = (_p: string, level: number, _m: number, args: Uint8Array[]) => e.rpc(5, level, args, TERM_READ);
+    if (e.termAlias) {
+      e.node.aliasTool(e.termAlias, "p2pact.term");
+      e.node.handleToolAll(e.termAlias, termHandler);
+    } else e.node.handleToolAll("p2pact.term", termHandler);
     e.node.handleTool("com.example.hello", 1, (_p, args) => ["hello " + decode(args[0])]);
     e.node.start();
     return e;
@@ -87,7 +98,7 @@ export class FakeEngine {
     this.seen.push({ tool, method, params, level });
     // one P2PACT method carries all of the tool: the level is checked on the JSON-RPC method (chat spec §6)
     if (!reads.has(method) && level < LevelWrite) throw new P2PACTError(ErrForbidden, "forbidden");
-    const resp = this.overrides.get(`${tool}:${method}`)?.(params) ?? (tool === 1 ? this.chat(method) : tool === 2 ? this.fleet(method, params) : tool === 6 ? this.screen(method) : this.plugins(method));
+    const resp = this.overrides.get(`${tool}:${method}`)?.(params) ?? (tool === 1 ? this.chat(method) : tool === 2 ? this.fleet(method, params) : tool === 6 ? this.screen(method) : tool === 5 ? this.term(method) : this.plugins(method));
     return [wire(resp)];
   }
 
@@ -120,6 +131,11 @@ export class FakeEngine {
   private screen(method: string): JsonMap {
     const stem = method.replace("/", ".");
     return Fixtures.exists("p2pact.screen", stem + ".response") ? Fixtures.read("p2pact.screen", stem + ".response") : { jsonrpc: "2.0", error: { code: -32601, message: "no method " + method } };
+  }
+
+  private term(method: string): JsonMap {
+    const stem = method.replace("/", ".");
+    return Fixtures.exists("p2pact.term", stem + ".response") ? Fixtures.read("p2pact.term", stem + ".response") : { jsonrpc: "2.0", error: { code: -32601, message: "no method " + method } };
   }
 
   private plugins(method: string): JsonMap {
@@ -156,10 +172,12 @@ export class FakeEngine {
 export class Harness {
   engine!: FakeEngine;
   client!: P2pactClient;
+  /** Serve the terminal only under this former name. */
+  termAlias?: string;
 
   /** Starts the engine and the client; pairs with `wants` and waits until the computer's hello came. */
   async connect(wants: readonly Grant[] = DEFAULT_WANTS, decide?: (w: Grant[]) => Grant[]): Promise<Computer> {
-    this.engine = await FakeEngine.start();
+    this.engine = await FakeEngine.start(this.termAlias);
     if (decide) this.engine.decide = decide;
     this.client = await P2pactClient.open(tmp(), "Test app", { udp: "127.0.0.1:0", tcp: null });
     const events = this.client.computerEvents;

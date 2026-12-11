@@ -86,6 +86,7 @@ await chat.prompt(sessions[0].id, "run the tests");      // resolves when the tu
 
 await computer.fleet.watch();                            // computer.fleet.events
 await computer.plugins.list();
+await computer.term.openAndWait("/work/repo", 80, 24);   // computer.term.output: bytes; reattaches after a reconnect
 ```
 
 Calls reject with `ForbiddenError` (grants do not allow it, spec §8.1), `NoMethodError`,
