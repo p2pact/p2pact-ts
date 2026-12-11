@@ -19,7 +19,8 @@ import { allowed, hintsFromWire, hintsToWire, Identity, Invite, offered, Prologu
 const pInit = 1, pResp = 2, pPair1 = 3, pPair2 = 4, pPair3 = 5, pData = 6, pReset = 7;
 const tsSkew = 120_000n * 1_000_000n; // ns
 const initEvery = 1000;
-const maxHsQueue = 64; // handshake packets waiting for their (maybe async) DH; more are dropped
+const maxInitQueue = 32; // pInit packets (from anyone) waiting for their (maybe async) DH; more are dropped
+const maxKnownQueue = 1024; // pResp/pPair of a handshake or invite we know: outside the pInit limit
 const autoConnect = 30_000;
 const aliveFor = 60_000;
 const keepaliveGap = 25_000;
@@ -292,7 +293,8 @@ export class Node {
   private learner?: DictLearner;
   private timers: ReturnType<typeof setInterval>[] = [];
   private hsChain: Promise<void> = Promise.resolve();
-  private hsQueued = 0;
+  private initQueued = 0;
+  private knownQueued = 0;
   private woken = false;
   private closed = false;
   private hintsSent: Uint8Array | null = null; // our addresses as last announced (reannounce)
@@ -1062,7 +1064,7 @@ export class Node {
         case pPair3: {
           if (!this.hsPlausible(pkt[0], pkt)) return;
           const f = { [pInit]: this.onInit, [pResp]: this.onResp, [pPair1]: this.onPair1, [pPair2]: this.onPair2, [pPair3]: this.onPair3 }[pkt[0]];
-          return this.serial(() => f.call(this, Date.now(), pkt, from)); // now: when it is handled
+          return this.serial(pkt[0] === pInit, () => f.call(this, Date.now(), pkt, from)); // now: when it is handled
         }
         case pReset: {
           const idx = u32(pkt, 1);
@@ -1082,10 +1084,13 @@ export class Node {
   /** serial runs the handshake steps one after another: their DH may be async (a WebCrypto key),
    * and the packets of a handshake must not overtake each other. A step that throws is a
    * malformed packet: dropped. */
-  private serial(f: () => Promise<void>) {
-    if (this.hsQueued >= maxHsQueue) return; // a flood of handshake packets: dropped, they are retried
-    this.hsQueued++;
-    this.hsChain = this.hsChain.then(f).catch(() => {}).then(() => void this.hsQueued--);
+  private serial(isInit: boolean, f: () => Promise<void>) {
+    // a pInit costs a DH for anyone who sends one: its own small limit, so junk cannot crowd out
+    // the replies (pResp, pPair2/3) to handshakes we started, which are plausible only when known
+    if (isInit ? this.initQueued >= maxInitQueue : this.knownQueued >= maxKnownQueue) return; // dropped, they are retried
+    if (isInit) this.initQueued++;
+    else this.knownQueued++;
+    this.hsChain = this.hsChain.then(f).catch(() => {}).then(() => void (isInit ? this.initQueued-- : this.knownQueued--));
   }
 
   /** cheap checks before a handshake packet is queued: size, a known handshake or invite, the

@@ -26,7 +26,7 @@ export type { Road, Endpoint } from "./roads.js";
 export { WsRelayRoad, type WebSocketCtor, type WebSocketLike } from "./relay-ws.js";
 export { AttachedRoad, MaxRoadPacket, DefaultAppRate, type AppRoad, type AppRoadConfig } from "./approad.js";
 export { MemoryStorage, type Storage } from "./storage.js";
-export { IdbStorage } from "./storage-idb.js";
+export { IdbStorage, IdbBlockedError } from "./storage-idb.js";
 export { webCurves, loadWebIdentity, SealedStorage, SealedStorageError, WebKeysError } from "./webkeys.js";
 export { Identity } from "./store.js";
 export { P2pactClient, Computer, DEFAULT_WANTS, Tools } from "./client/client.js";

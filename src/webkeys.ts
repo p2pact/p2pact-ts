@@ -8,7 +8,7 @@
 //
 // Without WebCrypto X25519/Ed25519 (older browsers) the node falls back to the noble libraries
 // with the raw key in the database, as before, and says so: Identity.protection === "bytes".
-import { equal, fromBase64 } from "./bytes.js";
+import { equal, fromBase64, toBase64 } from "./bytes.js";
 import { ed25519, x25519 as curve25519 } from "@noble/curves/ed25519.js";
 import { Identity } from "./store.js";
 import { x25519Keypair, type Signer, type StaticKey } from "./crypto.js";
@@ -18,6 +18,10 @@ import { readText, type Storage } from "./storage.js";
 export interface KeyVault {
   getObject(name: string): Promise<unknown>;
   putObject(name: string, value: unknown): Promise<void>;
+  /** store unless present, atomically; returns what is stored (two tabs agree on one key) */
+  putObjectIfAbsent?(name: string, value: unknown): Promise<unknown>;
+  /** blob + `sealed` record in one transaction, if the record is still `expect` (IdbStorage) */
+  commitSealed?(name: string | null, blob: Uint8Array | null, expect: unknown, meta: unknown): Promise<boolean>;
 }
 
 const subtle = (): SubtleCrypto => globalThis.crypto.subtle;
@@ -228,7 +232,24 @@ export async function loadWrapKey(vault: KeyVault): Promise<CryptoKey> {
   const have = (await vault.getObject("wrap")) as CryptoKey | undefined;
   if (have && typeof have === "object" && have.extractable === false) return have;
   const k = await subtle().generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  if (vault.putObjectIfAbsent) {
+    const got = (await vault.putObjectIfAbsent("wrap", k)) as CryptoKey;
+    if (got && typeof got === "object" && got.extractable === false) return got; // another tab may have won
+  }
   await vault.putObject("wrap", k);
+  return k;
+}
+
+/** the non-extractable HMAC key that signs the `sealed` record */
+async function loadMacKey(vault: KeyVault): Promise<CryptoKey> {
+  const have = (await vault.getObject("mac")) as CryptoKey | undefined;
+  if (have && typeof have === "object" && have.extractable === false) return have;
+  const k = await subtle().generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  if (vault.putObjectIfAbsent) {
+    const got = (await vault.putObjectIfAbsent("mac", k)) as CryptoKey;
+    if (got && typeof got === "object" && got.extractable === false) return got;
+  }
+  await vault.putObject("mac", k);
   return k;
 }
 
@@ -263,69 +284,128 @@ async function openBlob(key: CryptoKey, name: string, blob: Uint8Array): Promise
 interface SealMeta {
   v: 1;
   gens: Record<string, number>;
+  mac: string; // base64 HMAC of the counters under a non-extractable key
 }
+
+const macInput = (gens: Record<string, number>) =>
+  utf8.encode("p2pact-sealed\0" + JSON.stringify(Object.keys(gens).sort().map((k) => [k, gens[k]])));
 
 /** SealedStorage keeps the named blobs encrypted in the inner storage; the node reads and writes
  * them synchronously from memory, and the encrypted copy follows behind (flush() waits). The
  * rest passes straight through.
  *
  * Once anything is sealed, a `sealed` record in the vault says so, with a generation counter per
- * blob (also in the blob's AAD): a blob in the clear is then refused (no downgrade), and so is
- * one older than the counter (no rollback to a copy with a revoked pair). A blob found in the
- * clear before that (an old database) is sealed on open. Failures throw SealedStorageError. */
+ * blob (also in the blob's AAD) signed with a non-extractable HMAC key: a blob in the clear is
+ * then refused (no downgrade), and so is one older than the counter (no rollback to a copy with a
+ * revoked pair); a sealed blob with no record, or a record whose signature fails, is refused too.
+ * Blob and record are written in one IndexedDB transaction, and a generation is max(stored, own)
+ * + 1 read before the write, so two tabs on one database do not fall out of step. A blob found
+ * in the clear before any sealing (an old database) is sealed on open. Failures throw
+ * SealedStorageError. */
 export class SealedStorage implements Storage {
   private plain = new Map<string, Uint8Array>();
   private gens: Record<string, number> = {};
   private chain: Promise<void> = Promise.resolve();
   private failed?: unknown;
+  private mac!: CryptoKey;
 
   private constructor(private inner: Storage, private key: CryptoKey, private names: Set<string>, private vault: KeyVault) {}
 
+  private async readMeta(): Promise<SealMeta | undefined> {
+    const m = (await this.vault.getObject("sealed")) as SealMeta | undefined;
+    if (m === undefined) return undefined;
+    if (!m || m.v !== 1 || !m.gens || typeof m.gens !== "object" || typeof m.mac !== "string") throw new SealedStorageError("the sealed-blob record is damaged");
+    const ok = await subtle().verify("HMAC", this.mac, fromBase64(m.mac) as BufferSource, macInput(m.gens) as BufferSource);
+    if (!ok) throw new SealedStorageError("the sealed-blob record does not verify: it was changed or does not belong to this key");
+    return m;
+  }
+
+  private async signMeta(gens: Record<string, number>): Promise<SealMeta> {
+    const sig = new Uint8Array(await subtle().sign("HMAC", this.mac, macInput(gens) as BufferSource));
+    return { v: 1, gens, mac: toBase64(sig) };
+  }
+
   static async open(inner: Storage, key: CryptoKey, names: string[], vault: KeyVault): Promise<SealedStorage> {
     const s = new SealedStorage(inner, key, new Set(names), vault);
-    const m = (await vault.getObject("sealed")) as SealMeta | undefined;
-    const meta = m && m.v === 1 && m.gens && typeof m.gens === "object" ? m : undefined;
-    if (meta) s.gens = { ...meta.gens };
-    for (const name of names) {
-      const raw = inner.read(name);
-      if (!raw) continue;
-      if (isSealed(raw)) {
-        const o = await openBlob(key, name, raw);
-        if (!o) throw new SealedStorageError(`sealed blob ${name} cannot be opened: the key does not match or the blob is damaged`);
-        if (o.gen < (s.gens[name] ?? 0)) throw new SealedStorageError(`sealed blob ${name} is older than the last one written: rolled back`);
-        s.gens[name] = o.gen;
-        s.plain.set(name, o.data);
-      } else if (meta) {
-        throw new SealedStorageError(`blob ${name} is in the clear although it was sealed: refusing the downgrade`);
-      } else {
-        s.plain.set(name, raw); // old, in the clear, nothing sealed yet: seal it now
-        s.queue(name, raw);
+    s.mac = await loadMacKey(vault);
+    let meta: SealMeta | undefined;
+    for (let attempt = 0; ; attempt++) {
+      meta = await s.readMeta();
+      s.gens = meta ? { ...meta.gens } : {};
+      s.plain.clear();
+      try {
+        await s.load(meta);
+        break;
+      } catch (e) {
+        // another tab may have sealed a newer blob between our read of the files and of the record
+        const r = inner as { reload?: () => Promise<void> };
+        if (attempt < 2 && e instanceof SealedStorageError && /rolled back/.test(e.message) && r.reload) {
+          await r.reload();
+          continue;
+        }
+        throw e;
       }
     }
-    if (!meta) s.chain = s.chain.then(() => s.putMeta({ v: 1, gens: { ...s.gens } }));
+    if (!meta) s.chain = s.chain.then(() => s.commit(null, null));
     await s.flush();
     return s;
   }
 
-  private async putMeta(m: SealMeta) {
-    try {
-      await this.vault.putObject("sealed", m);
-    } catch (e) {
-      this.failed = e;
+  private async load(meta: SealMeta | undefined) {
+    for (const name of this.names) {
+      const raw = this.inner.read(name);
+      if (!raw) continue;
+      if (isSealed(raw)) {
+        if (!meta) throw new SealedStorageError(`sealed blob ${name} has no counter record: refusing it`);
+        const o = await openBlob(this.key, name, raw);
+        if (!o) throw new SealedStorageError(`sealed blob ${name} cannot be opened: the key does not match or the blob is damaged`);
+        if (o.gen < (this.gens[name] ?? 0)) throw new SealedStorageError(`sealed blob ${name} is older than the last one written: rolled back`);
+        this.gens[name] = o.gen;
+        this.plain.set(name, o.data);
+      } else if (meta) {
+        throw new SealedStorageError(`blob ${name} is in the clear although it was sealed: refusing the downgrade`);
+      } else {
+        this.plain.set(name, raw); // old, in the clear, nothing sealed yet: seal it now
+        this.queue(name, raw);
+      }
     }
   }
 
-  /** queue writes the sealed copy, then the counter: a crash between leaves a blob newer than the
-   * counter, which opens; the other order would refuse a good blob. */
+  /** commit seals `data` under the next generation and writes it with the record, in one
+   * transaction when the vault can; a tab that lost the race to another goes again. */
+  private async commit(name: string | null, data: Uint8Array | null) {
+    for (let i = 0; i < 20; i++) {
+      const stored = await this.readMeta();
+      const gens = { ...(stored?.gens ?? {}) };
+      for (const [k, v] of Object.entries(this.gens)) gens[k] = Math.max(gens[k] ?? 0, v);
+      let blob: Uint8Array | null = null;
+      if (name !== null) {
+        gens[name] = (gens[name] ?? 0) + 1;
+        if (data) blob = await sealBlob(this.key, name, gens[name], data);
+      }
+      const meta = await this.signMeta(gens);
+      if (this.vault.commitSealed && (this.inner as unknown) === this.vault) {
+        if (!(await this.vault.commitSealed(name, blob, stored ?? null, meta))) continue;
+      } else {
+        // no transaction over both: the blob first, then the record; a crash between leaves a
+        // blob newer than the record, which opens
+        if (name !== null) {
+          if (blob) this.inner.write(name, blob);
+          else this.inner.remove(name);
+        }
+        await this.vault.putObject("sealed", meta);
+      }
+      this.gens = gens;
+      return;
+    }
+    throw new SealedStorageError("could not write the sealed blob: the database keeps changing under us");
+  }
+
   private queue(name: string, data: Uint8Array | null) {
-    const gen = (this.gens[name] = (this.gens[name] ?? 0) + 1);
     const copy = data && new Uint8Array(data);
-    const snap: SealMeta = { v: 1, gens: { ...this.gens } };
     this.chain = this.chain.then(async () => {
       try {
-        if (copy) this.inner.write(name, await sealBlob(this.key, name, gen, copy));
-        else this.inner.remove(name);
-        await this.putMeta(snap);
+        await this.commit(name, copy);
       } catch (e) {
         this.failed = e;
       }

@@ -11,7 +11,7 @@ import { zlibCodec } from "../src/compress-node.js";
 import { address, ed25519Sign, x25519, x25519Keypair } from "../src/crypto.js";
 import { Handshake } from "../src/noise.js";
 import { Node } from "../src/node-fs.js";
-import { IdbStorage } from "../src/storage-idb.js";
+import { IdbBlockedError, IdbStorage } from "../src/storage-idb.js";
 import { Identity, Invite } from "../src/store.js";
 import { loadWebIdentity, loadWrapKey, SealedStorage, WebStaticKey, webCurves } from "../src/webkeys.js";
 import { eventually, tmp } from "./util.js";
@@ -322,7 +322,7 @@ test("4, 5: after sealing, a blob in the clear is refused; so is an older sealed
 
 test("6: handshake packets are checked before the queue and the queue is bounded", async () => {
   const n = new Node(tmp(), "N");
-  const priv = n as unknown as { hsQueued: number; invites: Map<string, unknown> };
+  const priv = n as unknown as { initQueued: number; knownQueued: number; hs: Map<number, unknown>; invites: Map<string, unknown> };
   try {
     const pkt = (type: number, len: number) => { const b = new Uint8Array(len); for (let o = 0; o < len; o += 32768) globalThis.crypto.getRandomValues(b.subarray(o, Math.min(len, o + 32768))); b[0] = type; return b; };
     const from = { road: { send() {}, close() {} }, addr: "x" } as never;
@@ -334,17 +334,24 @@ test("6: handshake packets are checked before the queue and the queue is bounded
       n.receive(pkt(5, 200), from);
       n.receive(pkt(1, 1 << 20), from); // too big
     }
-    assert.equal(priv.hsQueued, 0, "nothing implausible is queued");
+    assert.equal(priv.initQueued + priv.knownQueued, 0, "nothing implausible is queued");
     for (let i = 0; i < 1000; i++) n.receive(pkt(1, 200), from);
-    assert.ok(priv.hsQueued > 0 && priv.hsQueued <= 64, `queue depth ${priv.hsQueued}`);
-    await eventually("the queue drains", () => priv.hsQueued === 0);
+    assert.ok(priv.initQueued > 0 && priv.initQueued <= 32, `pInit queue depth ${priv.initQueued}`);
+    // junk pInit fills its own limit; a reply to a handshake we know still gets in
+    priv.hs.set(77, { pair: false, hs: null, at: Date.now(), early: [] });
+    const resp = pkt(2, 200);
+    new DataView(resp.buffer).setUint32(1, 77);
+    n.receive(resp, from);
+    assert.equal(priv.knownQueued, 1, "a pResp to a known handshake is outside the pInit limit");
+    priv.hs.delete(77);
+    await eventually("the queue drains", () => priv.initQueued === 0 && priv.knownQueued === 0);
     // an invite that has expired is not queued, judged by the clock now
     const inv = n.invite(1);
     await new Promise((r) => setTimeout(r, 20));
     const p1 = pkt(3, 200);
     p1.set(inv.id, 1);
     n.receive(p1, from);
-    assert.equal(priv.hsQueued, 0);
+    assert.equal(priv.initQueued + priv.knownQueued, 0);
   } finally {
     n.close();
   }
@@ -401,4 +408,67 @@ test("8: two tabs opening one database under a Web Lock end up with one identity
   } finally {
     delete (nav as { locks?: unknown }).locks;
   }
+});
+
+test("A: two tabs on one database keep sealing without losing the pairs", async () => {
+  const idb = new IDBFactory();
+  const t = (x: string) => new TextEncoder().encode(x);
+  const a = await IdbStorage.open("tabs", idb);
+  const b = await IdbStorage.open("tabs", idb);
+  const key = await loadWrapKey(a);
+  const sa = await SealedStorage.open(a, key, ["net-peers.json"], a);
+  const sb = await SealedStorage.open(b, await loadWrapKey(b), ["net-peers.json"], b);
+  for (let i = 0; i < 6; i++) {
+    sa.write("net-peers.json", t("a" + i));
+    sb.write("net-peers.json", t("b" + i)); // both write at once
+  }
+  await Promise.all([sa.flush(), sb.flush()]);
+  const c = await IdbStorage.open("tabs", idb);
+  const sc = await SealedStorage.open(c, await loadWrapKey(c), ["net-peers.json"], c); // no "rolled back"
+  const got = new TextDecoder().decode(sc.read("net-peers.json")!);
+  assert.match(got, /^[ab]5$/, "the last write of one tab");
+  // and a tab that opened before the others wrote carries on with the newer counter
+  sa.write("net-peers.json", t("late"));
+  await sa.flush();
+  await SealedStorage.open(c, await loadWrapKey(c), ["net-peers.json"], c).catch(() => {});
+  const d = await IdbStorage.open("tabs", idb);
+  const sd = await SealedStorage.open(d, await loadWrapKey(d), ["net-peers.json"], d);
+  assert.equal(new TextDecoder().decode(sd.read("net-peers.json")!), "late");
+  for (const x of [a, b, c, d]) x.close();
+});
+
+test("C: an upgrade blocked by an old tab fails with IdbBlockedError, not a hang", async () => {
+  const idb = new IDBFactory();
+  const old = idb.open("old", 1); // an old tab: version 1, no onversionchange handler
+  old.onupgradeneeded = () => old.result.createObjectStore("files");
+  const conn = await new Promise<IDBDatabase>((res) => (old.onsuccess = () => res(old.result)));
+  await assert.rejects(IdbStorage.open("old", idb, { blockedMs: 50 }), IdbBlockedError);
+  conn.close(); // the old tab goes away: opening works
+  const ok = await IdbStorage.open("old", idb, { blockedMs: 2000 });
+  ok.close();
+});
+
+test("D: the sealed record is signed; a sealed blob without it, or with a forged one, is refused", async () => {
+  const idb = new IDBFactory();
+  const t = (x: string) => new TextEncoder().encode(x);
+  const base = await IdbStorage.open("mac", idb);
+  const key = await loadWrapKey(base);
+  const s = await SealedStorage.open(base, key, ["net-peers.json"], base);
+  s.write("net-peers.json", t("[p]"));
+  await s.flush();
+  const rec = (await base.getObject("sealed")) as { v: number; gens: Record<string, number>; mac: string };
+  await base.putObject("sealed", { ...rec, gens: { "net-peers.json": 0 } }); // counter wound back by hand
+  await assert.rejects(SealedStorage.open(base, key, ["net-peers.json"], base), (e: Error) => e instanceof SealedStorageError && /verify/.test(e.message));
+  await base.putObject("sealed", rec);
+  await SealedStorage.open(base, key, ["net-peers.json"], base); // the real one opens
+  base.close();
+  // the record is gone (a wiped key store, a hand edit): the sealed blob is not taken on trust
+  const raw = await IdbStorage.open("mac", idb);
+  const blob = new Uint8Array(raw.read("net-peers.json")!);
+  const idb2 = new IDBFactory();
+  const fresh = await IdbStorage.open("mac2", idb2);
+  fresh.write("net-peers.json", blob);
+  await assert.rejects(SealedStorage.open(fresh, key, ["net-peers.json"], fresh), (e: Error) => e instanceof SealedStorageError && /no counter record/.test(e.message));
+  raw.close();
+  fresh.close();
 });
