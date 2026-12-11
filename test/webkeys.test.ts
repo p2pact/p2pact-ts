@@ -119,7 +119,7 @@ test("a handshake with a non-extractable static key against one with bytes compl
 async function webNode(idb: IDBFactory, db: string, curves?: boolean) {
   const base = await IdbStorage.open(db, idb);
   const identity = await loadWebIdentity(base, base, { curves });
-  const st = await SealedStorage.open(base, await loadWrapKey(base), ["net-peers.json"]);
+  const st = await SealedStorage.open(base, await loadWrapKey(base), ["net-peers.json"], base);
   const n = new Node(st, "Browser", { codec: zlibCodec, identity });
   await n.listenUDP("127.0.0.1:0");
   n.handle(64, 1, (_p, args) => [decode(args[0])]);
@@ -195,7 +195,7 @@ test("a pair secret stored in the clear by an old version is sealed when the dat
   const peers = [{ addr: "x", key: toBase64(new Uint8Array(32)), name: "m", pair_secret: toBase64(secret), hints: {}, added: 1 }];
   base.write("net-peers.json", new TextEncoder().encode(JSON.stringify(peers)));
   await base.flush();
-  const sealed = await SealedStorage.open(base, await loadWrapKey(base), ["net-peers.json"]);
+  const sealed = await SealedStorage.open(base, await loadWrapKey(base), ["net-peers.json"], base);
   assert.equal(JSON.parse(new TextDecoder().decode(sealed.read("net-peers.json")!))[0].pair_secret, toBase64(secret), "the node reads it as before");
   await sealed.flush();
   base.close();
@@ -206,12 +206,199 @@ test("a sealed blob is bound to its name and to the key", async () => {
   const idb = new IDBFactory();
   const base = await IdbStorage.open("bound", idb);
   const key = await loadWrapKey(base);
-  const s = await SealedStorage.open(base, key, ["net-peers.json", "other"]);
+  const s = await SealedStorage.open(base, key, ["net-peers.json", "other"], base);
   s.write("net-peers.json", new TextEncoder().encode("[]"));
   await s.flush();
   base.write("other", base.read("net-peers.json")!); // a blob moved to another name
-  await assert.rejects(SealedStorage.open(base, key, ["other"]), /cannot be opened/);
+  await assert.rejects(SealedStorage.open(base, key, ["other"], base), /cannot be opened/);
   const other = (await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])) as CryptoKey;
-  await assert.rejects(SealedStorage.open(base, other, ["net-peers.json"]), /cannot be opened/);
+  await assert.rejects(SealedStorage.open(base, other, ["net-peers.json"], base), /cannot be opened/);
   base.close();
+});
+
+// --- the audit's points ---
+
+import { SealedStorageError, WebKeysError, resetWebCurves } from "../src/webkeys.js";
+import { MemoryStorage } from "../src/storage.js";
+
+const legacyFile = (o: Record<string, string>) => new TextEncoder().encode(JSON.stringify(o));
+const vaultOf = () => {
+  const m = new Map<string, unknown>();
+  return { m, v: { getObject: async (n: string) => m.get(n), putObject: async (n: string, x: unknown) => void m.set(n, x) } };
+};
+
+test("1: a device with a WebCrypto identity never gets a new one by a silent fallback; a failed probe is not remembered", async () => {
+  const { m, v } = vaultOf();
+  const st = new MemoryStorage();
+  const first = await loadWebIdentity(v, st);
+  const kept = m.get("identity");
+  await assert.rejects(loadWebIdentity(v, st, { curves: false }), WebKeysError);
+  assert.equal(m.get("identity"), kept, "the stored identity is untouched");
+  assert.equal(st.read("net-key.json"), undefined, "no new identity in the old file either");
+  // the probe: a failure now does not stick
+  resetWebCurves();
+  const orig = subtle.generateKey;
+  (subtle as unknown as { generateKey: unknown }).generateKey = async () => { throw new Error("locked"); };
+  try {
+    assert.equal(await webCurves(), false);
+  } finally {
+    delete (subtle as unknown as { generateKey?: unknown }).generateKey;
+    assert.equal(subtle.generateKey, orig);
+  }
+  assert.equal(await webCurves(), true, "probed again, not cached as a failure");
+  assert.equal((await loadWebIdentity(v, st)).addr, first.addr);
+});
+
+test("2: an old file with the X25519 key and no usable signing seed keeps its address; a failed check loses nothing", async () => {
+  const seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  const pub = x25519Keypair(seed).public;
+  for (const sign of [undefined, toBase64(new Uint8Array(16)), "!!"]) {
+    const { m, v } = vaultOf();
+    const st = new MemoryStorage();
+    st.write("net-key.json", legacyFile({ private: toBase64(seed), public: toBase64(pub), ...(sign ? { sign } : {}) }));
+    const id = await loadWebIdentity(v, st);
+    assert.equal(id.addr, address(pub), "the address survives");
+    assert.equal(id.protection, "webcrypto");
+    assert.equal(id.sign.public.length, 32);
+    assert.equal(ed25519.verify(await id.sign.sign(Uint8Array.of(1)), Uint8Array.of(1), id.sign.public), true);
+    assert.ok(m.has("identity"));
+    assert.equal(st.read("net-key.json"), undefined);
+  }
+  // the public key in the file does not match the private one: nothing is imported, nothing erased
+  const { m, v } = vaultOf();
+  const st = new MemoryStorage();
+  const bad = legacyFile({ private: toBase64(seed), public: toBase64(new Uint8Array(32).fill(1)), sign: toBase64(seed) });
+  st.write("net-key.json", bad);
+  const id = await loadWebIdentity(v, st);
+  assert.equal(id.protection, "bytes");
+  assert.equal(m.has("identity"), false);
+  assert.deepEqual(st.read("net-key.json"), bad, "the old file is untouched");
+});
+
+test("2: if WebCrypto cannot import PKCS#8 raw keys, the probe fails and the old key stays (noble path)", async () => {
+  const seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  const { m, v } = vaultOf();
+  const st = new MemoryStorage();
+  st.write("net-key.json", legacyFile({ private: toBase64(seed), public: toBase64(x25519Keypair(seed).public), sign: toBase64(seed) }));
+  resetWebCurves();
+  const orig = subtle.importKey;
+  (subtle as unknown as { importKey: unknown }).importKey = async (fmt: string, ...rest: unknown[]) => {
+    if (fmt === "pkcs8") throw new Error("no pkcs8");
+    return (orig as (...a: unknown[]) => unknown).call(subtle, fmt, ...rest);
+  };
+  try {
+    const id = await loadWebIdentity(v, st);
+    assert.equal(id.protection, "bytes");
+    assert.equal(id.addr, address(x25519Keypair(seed).public), "same address, key kept");
+    assert.equal(m.has("identity"), false);
+    assert.ok(st.read("net-key.json"));
+  } finally {
+    delete (subtle as unknown as { importKey?: unknown }).importKey;
+    resetWebCurves();
+  }
+});
+
+test("4, 5: after sealing, a blob in the clear is refused; so is an older sealed copy; the error is SealedStorageError", async () => {
+  const idb = new IDBFactory();
+  const base = await IdbStorage.open("gen", idb);
+  const key = await loadWrapKey(base);
+  const t = (x: string) => new TextEncoder().encode(x);
+  const s = await SealedStorage.open(base, key, ["net-peers.json"], base);
+  s.write("net-peers.json", t("[peer1]"));
+  await s.flush();
+  const old = new Uint8Array(base.read("net-peers.json")!);
+  s.write("net-peers.json", t("[]")); // the peer is revoked
+  await s.flush();
+  assert.deepEqual(await SealedStorage.open(base, key, ["net-peers.json"], base).then((x) => x.read("net-peers.json")), t("[]"), "the latest opens");
+  base.write("net-peers.json", old); // a rollback to the copy with the revoked peer
+  await base.flush();
+  await assert.rejects(SealedStorage.open(base, key, ["net-peers.json"], base), (e: Error) => e instanceof SealedStorageError && /rolled back/.test(e.message));
+  base.write("net-peers.json", t('[{"pair_secret":"x"}]')); // a downgrade to the clear
+  await assert.rejects(SealedStorage.open(base, key, ["net-peers.json"], base), (e: Error) => e instanceof SealedStorageError && /downgrade/.test(e.message));
+  const other = (await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])) as CryptoKey;
+  await assert.rejects(SealedStorage.open(base, other, ["net-peers.json"], base), SealedStorageError);
+  base.close();
+});
+
+test("6: handshake packets are checked before the queue and the queue is bounded", async () => {
+  const n = new Node(tmp(), "N");
+  const priv = n as unknown as { hsQueued: number; invites: Map<string, unknown> };
+  try {
+    const pkt = (type: number, len: number) => { const b = new Uint8Array(len); for (let o = 0; o < len; o += 32768) globalThis.crypto.getRandomValues(b.subarray(o, Math.min(len, o + 32768))); b[0] = type; return b; };
+    const from = { road: { send() {}, close() {} }, addr: "x" } as never;
+    for (let i = 0; i < 500; i++) {
+      n.receive(pkt(1, 20), from); // too short for an init
+      n.receive(pkt(2, 200), from); // a reply to nothing
+      n.receive(pkt(3, 200), from); // an invite nobody made
+      n.receive(pkt(4, 200), from);
+      n.receive(pkt(5, 200), from);
+      n.receive(pkt(1, 1 << 20), from); // too big
+    }
+    assert.equal(priv.hsQueued, 0, "nothing implausible is queued");
+    for (let i = 0; i < 1000; i++) n.receive(pkt(1, 200), from);
+    assert.ok(priv.hsQueued > 0 && priv.hsQueued <= 64, `queue depth ${priv.hsQueued}`);
+    await eventually("the queue drains", () => priv.hsQueued === 0);
+    // an invite that has expired is not queued, judged by the clock now
+    const inv = n.invite(1);
+    await new Promise((r) => setTimeout(r, 20));
+    const p1 = pkt(3, 200);
+    p1.set(inv.id, 1);
+    n.receive(p1, from);
+    assert.equal(priv.hsQueued, 0);
+  } finally {
+    n.close();
+  }
+});
+
+test("7: starting a connection holds its handshake before the async DH, so at most 3 are pending", async () => {
+  const a = new Node(tmp(), "A");
+  const b = new Node(tmp(), "B");
+  try {
+    await a.befriend({ addr: b.id.addr, key: b.id.key.public, name: "B", pairSecret: new Uint8Array(32), hints: { udp: ["127.0.0.1:1"] }, added: 0 });
+    const priv = a as unknown as { hs: Map<number, unknown>; peers: Map<string, { lastInit: number }>; startInit(now: number, peer: string, ps: unknown, f: null): void; peerState(p: string): { lastInit: number } };
+    const ps = priv.peerState(b.id.addr);
+    priv.startInit(Date.now(), b.id.addr, ps, null);
+    assert.equal(priv.hs.size, 1, "held at once");
+    for (let i = 0; i < 12; i++) {
+      ps.lastInit = 0;
+      priv.startInit(Date.now(), b.id.addr, ps, null); // all before any DH finishes
+    }
+    assert.ok(priv.hs.size <= 3, `${priv.hs.size} pending`);
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+test("8: a newer version in another tab is not blocked by our connection", async () => {
+  const idb = new IDBFactory();
+  const a = await IdbStorage.open("ver", idb);
+  const up = await new Promise<IDBDatabase>((res, rej) => {
+    const r = idb.open("ver", 3);
+    r.onupgradeneeded = () => {};
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+    r.onblocked = () => rej(new Error("blocked: our connection did not close"));
+  });
+  up.close();
+  a.close();
+});
+
+test("8: two tabs opening one database under a Web Lock end up with one identity", async () => {
+  const idb = new IDBFactory();
+  const nav = globalThis.navigator as unknown as { locks?: unknown };
+  let tail: Promise<unknown> = Promise.resolve();
+  Object.defineProperty(nav, "locks", {
+    configurable: true,
+    value: { request: (_n: string, f: () => Promise<unknown>) => { const r = tail.then(f); tail = r.catch(() => {}); return r; } },
+  });
+  try {
+    const [s1, s2] = await Promise.all([IdbStorage.open("tabs", idb), IdbStorage.open("tabs", idb)]);
+    const [i1, i2] = await Promise.all([loadWebIdentity(s1, s1, { lock: "p2pact-id:tabs" }), loadWebIdentity(s2, s2, { lock: "p2pact-id:tabs" })]);
+    assert.equal(i1.addr, i2.addr);
+    s1.close();
+    s2.close();
+  } finally {
+    delete (nav as { locks?: unknown }).locks;
+  }
 });

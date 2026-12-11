@@ -19,6 +19,7 @@ import { allowed, hintsFromWire, hintsToWire, Identity, Invite, offered, Prologu
 const pInit = 1, pResp = 2, pPair1 = 3, pPair2 = 4, pPair3 = 5, pData = 6, pReset = 7;
 const tsSkew = 120_000n * 1_000_000n; // ns
 const initEvery = 1000;
+const maxHsQueue = 64; // handshake packets waiting for their (maybe async) DH; more are dropped
 const autoConnect = 30_000;
 const aliveFor = 60_000;
 const keepaliveGap = 25_000;
@@ -291,6 +292,7 @@ export class Node {
   private learner?: DictLearner;
   private timers: ReturnType<typeof setInterval>[] = [];
   private hsChain: Promise<void> = Promise.resolve();
+  private hsQueued = 0;
   private woken = false;
   private closed = false;
   private hintsSent: Uint8Array | null = null; // our addresses as last announced (reannounce)
@@ -1054,15 +1056,14 @@ export class Node {
         case pData:
           return this.onData(now, pkt, from);
         case pInit:
-          return this.serial(() => this.onInit(now, pkt, from));
         case pResp:
-          return this.serial(() => this.onResp(now, pkt, from));
         case pPair1:
-          return this.serial(() => this.onPair1(now, pkt, from));
         case pPair2:
-          return this.serial(() => this.onPair2(now, pkt, from));
-        case pPair3:
-          return this.serial(() => this.onPair3(now, pkt, from));
+        case pPair3: {
+          if (!this.hsPlausible(pkt[0], pkt)) return;
+          const f = { [pInit]: this.onInit, [pResp]: this.onResp, [pPair1]: this.onPair1, [pPair2]: this.onPair2, [pPair3]: this.onPair3 }[pkt[0]];
+          return this.serial(() => f.call(this, Date.now(), pkt, from)); // now: when it is handled
+        }
         case pReset: {
           const idx = u32(pkt, 1);
           for (const s of [...this.sessions.values()]) {
@@ -1082,7 +1083,35 @@ export class Node {
    * and the packets of a handshake must not overtake each other. A step that throws is a
    * malformed packet: dropped. */
   private serial(f: () => Promise<void>) {
-    this.hsChain = this.hsChain.then(f).catch(() => {});
+    if (this.hsQueued >= maxHsQueue) return; // a flood of handshake packets: dropped, they are retried
+    this.hsQueued++;
+    this.hsChain = this.hsChain.then(f).catch(() => {}).then(() => void this.hsQueued--);
+  }
+
+  /** cheap checks before a handshake packet is queued: size, a known handshake or invite, the
+   * invite's time (now, not when the queue gets to it) */
+  private hsPlausible(type: number, pkt: Uint8Array): boolean {
+    if (pkt.length > MaxRoadPacketSize) return false;
+    switch (type) {
+      case pInit:
+        return pkt.length >= 5 + 32 + 48 + 16;
+      case pResp: {
+        const h = this.hs.get(u32(pkt, 1));
+        return pkt.length >= 9 + 32 + 20 && !!h && !h.pair;
+      }
+      case pPair1: {
+        const inv = pkt.length >= 21 + 32 ? this.invites.get(hex(pkt.subarray(1, 17))) : undefined;
+        return !!inv && Date.now() <= inv.exp.getTime();
+      }
+      case pPair2: {
+        const h = this.hs.get(u32(pkt, 1));
+        return pkt.length >= 9 + 32 + 48 + 16 && !!h && h.pair && !!h.done;
+      }
+      default: { // pPair3
+        const h = this.hs.get(u32(pkt, 1));
+        return pkt.length >= 5 + 48 + 16 && !!h && h.pair && !h.done;
+      }
+    }
   }
 
   private onData(now: number, pkt: Uint8Array, from: Endpoint) {
@@ -1539,20 +1568,22 @@ export class Node {
     const pending = [...this.hs.entries()].filter(([, h]) => !h.pair && h.peer === peer).sort((a, b) => a[1].at - b[1].at);
     while (pending.length >= 3) this.hs.delete(pending.shift()![0]);
     const hs = new Handshake({ pattern: "IK", initiator: true, prologue, s: this.id.key, rs: p.key });
+    const local = this.newIndex();
+    this.hs.set(local, { pair: false, hs, peer, at: now, early: [] }); // held before the async DH: the limit of 3 counts it
     const ts = new Uint8Array(8);
     new DataView(ts.buffer).setBigUint64(0, BigInt(now) * 1_000_000n);
     const body = concat(ts, be32(this.boot), first ?? new Uint8Array(0));
     // the DH with our static key may be async (WebCrypto): the start goes out when it is done
     void hs.writeMessage(body).then((msg1) => {
-      if (this.closed) return;
-      const local = this.newIndex();
-      this.hs.set(local, { pair: false, hs, peer, at: now, early: [] });
+      if (this.closed || this.hs.get(local)?.hs !== hs) return;
       const pkt = concat(Uint8Array.of(pInit), be32(local), msg1);
       for (const e of this.candidates(peer, ps, now, true)) {
         e.ep.road.send(e.ep.addr, pkt);
         e.lastSend = now;
       }
-    }, () => {});
+    }, () => {
+      if (this.hs.get(local)?.hs === hs) this.hs.delete(local);
+    });
   }
 
   private wake() {

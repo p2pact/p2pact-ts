@@ -27,7 +27,7 @@ export { WsRelayRoad, type WebSocketCtor, type WebSocketLike } from "./relay-ws.
 export { AttachedRoad, MaxRoadPacket, DefaultAppRate, type AppRoad, type AppRoadConfig } from "./approad.js";
 export { MemoryStorage, type Storage } from "./storage.js";
 export { IdbStorage } from "./storage-idb.js";
-export { webCurves, loadWebIdentity, SealedStorage } from "./webkeys.js";
+export { webCurves, loadWebIdentity, SealedStorage, SealedStorageError, WebKeysError } from "./webkeys.js";
 export { Identity } from "./store.js";
 export { P2pactClient, Computer, DEFAULT_WANTS, Tools } from "./client/client.js";
 export type { ClientConfig, ComputerEvent, ConnectionState, ToolEvent } from "./client/client.js";
@@ -69,8 +69,8 @@ export async function createBrowserNode(o: BrowserNodeOptions): Promise<Node> {
     // the keys are non-extractable WebCrypto keys, the pair secrets are sealed with another one;
     // an old database is moved over once (same address). Without WebCrypto X25519/Ed25519 the
     // bytes stay as before (node.id.protection === "bytes"), but the pair secrets are sealed.
-    identity = await loadWebIdentity(base, base);
-    storage = await SealedStorage.open(base, await loadWrapKey(base), ["net-peers.json"]);
+    identity = await loadWebIdentity(base, base, { lock: "p2pact-id:" + (o.db ?? "p2pact") });
+    storage = await SealedStorage.open(base, await loadWrapKey(base), ["net-peers.json"], base);
   }
   const opts: NodeOptions = { codec: await WasmCodec.load(zstdWasm), WebSocket: o.WebSocket, identity };
   const node = new Node(storage, o.name, opts);

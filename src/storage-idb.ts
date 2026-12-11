@@ -29,7 +29,10 @@ export class IdbStorage extends MemoryStorage {
     req.onupgradeneeded = () => {
       for (const n of [STORE, KEYS]) if (!req.result.objectStoreNames.contains(n)) req.result.createObjectStore(n);
     };
+    // another tab holding an older connection must not block an upgrade, nor we a newer one
+    req.onblocked = () => {};
     const db = await wrap(req);
+    db.onversionchange = () => db.close();
     const s = new IdbStorage(db);
     const tx = db.transaction(STORE, "readonly");
     const store = tx.objectStore(STORE);

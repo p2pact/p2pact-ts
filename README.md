@@ -113,6 +113,26 @@ The same classes work in Node.js with other parts: `new Node(storage, name, { co
 from `p2pact` is the Node.js flavour (files, node:zlib, UDP, TCP, the local socket).
 `node.setRelay(url)` listens on a WebSocket relay in either.
 
+### Keys in a browser
+
+The node key and the signing key are non-extractable WebCrypto keys (X25519, Ed25519) kept in
+IndexedDB: a script of the page can use them but cannot read their bytes. Pair secrets
+(`net-peers.json`) are sealed with AES-GCM under a non-extractable key; the blob carries a
+generation counter in its AAD, so an old blob is rejected, and a clear file is rejected after the
+first sealing. A blob that cannot be opened throws `SealedStorageError`, so the UI can offer to
+reset the pairs. If the browser has no WebCrypto X25519/Ed25519 the keys stay as bytes (noble);
+an existing non-extractable identity is never silently replaced by one.
+
+An identity made by an older version (raw bytes in `net-key.json`) is moved into WebCrypto once,
+with the same node address; the old record is erased only after the imported key is checked
+against the original.
+
+What this does not do: erasing the old record does not destroy the old bytes in LevelDB/SQLite
+files, journals or backups of the browser profile. The move protects against future leaks only.
+Full protection means a new identity (a new node address) and pairing again with every peer: make
+a fresh node (`createBrowserNode` with a new `db`), re-join each peer by invite and drop the old
+database. This is not automated.
+
 ## Status
 
 Pairing, sessions, UDP and TCP roads, delivery with congestion control, messages,
