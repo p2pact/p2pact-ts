@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"screen/open","params":{"screen":"1","max_size":1920,"fps":30,"control":true,"codecs":["h264"]}}

@@ -27,6 +27,7 @@ const CHAT_READ = new Set(["initialize", "session/list", "session/load", "_p2pac
   "_p2pact/history", "_p2pact/projects", "_p2pact/agents", "_p2pact/image", "_p2pact/diff"]);
 const FLEET_READ = new Set(["fleet/hello", "node/get", "session/list", "session/get", "session/messages", "fleet/watch", "fleet/unwatch"]);
 const PLUGINS_READ = new Set(["plugins/list", "plugins/log", "plugins/grants", "plugins/watch", "plugins/unwatch"]);
+const SCREEN_READ = new Set(["screen/list", "screen/open", "screen/keyframe", "screen/close"]);
 
 /** FakeEngine is a computer built from the library alone: it serves tools 1, 2 and 4 and a hosted
  * tool, and answers with the messages of the contract fixtures. What a client sent is in `seen`. */
@@ -63,6 +64,7 @@ export class FakeEngine {
     e.node.handleLevel(1, 1, (_p, level, args) => e.rpc(1, level, args, CHAT_READ));
     e.node.handleLevel(2, 1, (_p, level, args) => e.rpc(2, level, args, FLEET_READ));
     e.node.handleLevel(4, 1, (_p, level, args) => e.rpc(4, level, args, PLUGINS_READ));
+    e.node.handleLevel(6, 1, (_p, level, args) => e.rpc(6, level, args, SCREEN_READ));
     e.node.handleTool("com.example.hello", 1, (_p, args) => ["hello " + decode(args[0])]);
     e.node.start();
     return e;
@@ -85,7 +87,7 @@ export class FakeEngine {
     this.seen.push({ tool, method, params, level });
     // one P2PACT method carries all of the tool: the level is checked on the JSON-RPC method (chat spec §6)
     if (!reads.has(method) && level < LevelWrite) throw new P2PACTError(ErrForbidden, "forbidden");
-    const resp = this.overrides.get(`${tool}:${method}`)?.(params) ?? (tool === 1 ? this.chat(method) : tool === 2 ? this.fleet(method, params) : this.plugins(method));
+    const resp = this.overrides.get(`${tool}:${method}`)?.(params) ?? (tool === 1 ? this.chat(method) : tool === 2 ? this.fleet(method, params) : tool === 6 ? this.screen(method) : this.plugins(method));
     return [wire(resp)];
   }
 
@@ -113,6 +115,11 @@ export class FakeEngine {
       case "settings/set": stem = "settings-set"; break;
     }
     return stem ? Fixtures.read("p2pact.fleet", stem + ".response") : { jsonrpc: "2.0", result: { ok: true } };
+  }
+
+  private screen(method: string): JsonMap {
+    const stem = method.replace("/", ".");
+    return Fixtures.exists("p2pact.screen", stem + ".response") ? Fixtures.read("p2pact.screen", stem + ".response") : { jsonrpc: "2.0", error: { code: -32601, message: "no method " + method } };
   }
 
   private plugins(method: string): JsonMap {

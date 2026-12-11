@@ -31,6 +31,8 @@ export type { ClientConfig, ComputerEvent, ConnectionState, ToolEvent } from "./
 export { ChatClient } from "./client/chat.js";
 export { FleetClient } from "./client/fleet.js";
 export { PluginsClient } from "./client/plugins.js";
+export { ScreenClient } from "./client/screen.js";
+export type { ScreenEvent, ScreenFrame, ScreenInfo, ScreenInput, ScreenInputKind, ScreenOpenOptions, ScreenRoad, ScreenSession, ScreenStopReason } from "./client/screen.js";
 export * from "./client/errors.js";
 export * from "./client/chat-models.js";
 export * from "./client/fleet-models.js";

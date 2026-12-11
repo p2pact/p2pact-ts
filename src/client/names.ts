@@ -10,6 +10,9 @@ export const Tools = {
    * is declared. */
   TERM: "p2pact.term",
   TERM_NUMBER: 5,
+  /** The screens (tool 6, spec screen.md): `Computer.screen`. */
+  SCREEN: "p2pact.screen",
+  SCREEN_NUMBER: 6,
   CHAT_NUMBER: 1,
   FLEET_NUMBER: 2,
   PLUGINS_NUMBER: 4,

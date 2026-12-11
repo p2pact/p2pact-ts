@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"screen/input","params":{"id":"s-1","kind":"down","x":0.5,"y":0.25,"button":"left","at":1730000000000}}

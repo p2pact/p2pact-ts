@@ -10,6 +10,7 @@ import { FailedError, NoMethodError, RpcError, typed } from "./errors.js";
 import { FleetClient } from "./fleet.js";
 import { DEFAULT_WANTS, Tools } from "./names.js";
 import { PluginsClient } from "./plugins.js";
+import { ScreenClient } from "./screen.js";
 import { asMap, deferred, Events, normalize, obj, str, withTimeout, wire, type JsonMap } from "./support.js";
 
 export { DEFAULT_WANTS, Tools };
@@ -200,6 +201,9 @@ export class P2pactClient {
     else if (tool === Tools.PLUGINS_NUMBER) {
       if (ev === 1) c.plugins.notified(args);
     }
+    else if (tool === Tools.SCREEN_NUMBER) {
+      if (ev === 1) c.screen.notified(args);
+    }
     else this.toolEvents.emit({ computer: c, tool: this.node.peerToolName(addr, tool), toolNumber: tool, event: ev, args });
   }
 
@@ -231,6 +235,7 @@ export class Computer {
   private chat_?: ChatClient;
   private fleet_?: FleetClient;
   private plugins_?: PluginsClient;
+  private screen_?: ScreenClient;
 
   /** @internal */
   constructor(readonly owner: P2pactClient, readonly id: string) {}
@@ -293,6 +298,10 @@ export class Computer {
     return (this.plugins_ ??= new PluginsClient(this));
   }
 
+  get screen(): ScreenClient {
+    return (this.screen_ ??= new ScreenClient(this));
+  }
+
   /** whenOnline resolves when the computer's hello has come (at once, if it has). */
   whenOnline(): Promise<Computer> {
     return this.ready.promise;
@@ -305,6 +314,7 @@ export class Computer {
     this.chat.reconnected();
     this.fleet.reconnected();
     this.plugins_?.reconnected();
+    this.screen_?.reconnected();
     this.ready.resolve(this);
     this.owner.computerEvents.emit({ type: "online", computer: this });
   }
