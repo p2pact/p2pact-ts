@@ -25,6 +25,7 @@ export interface WebSocketLike {
 }
 export type WebSocketCtor = new (url: string) => WebSocketLike;
 
+const CONNECTING = 0;
 const OPEN = 1;
 const queueMax = 256;
 const keepaliveEvery = 25_000;
@@ -111,6 +112,19 @@ export class WsRelayRoad implements Road {
     c.ready = false;
     if (ws) {
       ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      if (ws.readyState === CONNECTING) {
+        // Firefox counts a socket closed while connecting as a failed connect and delays the next one to the
+        // same host:port (FailDelay, up to a minute) — the pair channel right after leaving the invite one
+        // waited for it. Close it once it opens instead; until then it only holds a pending connect.
+        ws.onopen = () => {
+          try {
+            ws.close();
+          } catch {
+            /* already closed */
+          }
+        };
+        return;
+      }
       try {
         ws.close();
       } catch {

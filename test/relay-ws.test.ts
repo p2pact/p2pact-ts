@@ -9,6 +9,7 @@ import { randomBytes } from "../src/crypto.js";
 import { Node } from "../src/node.js";
 import { MemoryStorage } from "../src/storage.js";
 import { Invite } from "../src/store.js";
+import { WsRelayRoad } from "../src/relay-ws.js";
 import { eventually } from "./util.js";
 import { goBinaries, GoPeer, startRelay, type GoRelay } from "./go-util.js";
 
@@ -89,4 +90,51 @@ test("a WebSocket node pairs with a Go device on the relay's TLS listener", { sk
     go.stop();
     b.close();
   }
+});
+
+// A fake WebSocket: the test drives open and close by hand.
+class FakeWs {
+  static all: FakeWs[] = [];
+  readyState = 0;
+  closes = 0;
+  sent: string[] = [];
+  onopen: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  onclose: ((ev: unknown) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  constructor(readonly url: string) {
+    FakeWs.all.push(this);
+  }
+  send(d: string) {
+    this.sent.push(d);
+  }
+  close() {
+    this.closes++;
+    this.readyState = 3;
+  }
+  open() {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+}
+
+test("leaving a channel does not close a WebSocket that is still connecting: it closes once open", () => {
+  FakeWs.all = [];
+  const road = new WsRelayRoad("ws://relay/p2pact", () => {}, FakeWs);
+  road.join("aa".repeat(16), "b");
+  const ws = FakeWs.all[0];
+  road.leave("aa".repeat(16));
+  // Firefox takes a close while connecting for a failed connect and delays the next one to the relay
+  assert.equal(ws.closes, 0, "closed while connecting");
+  ws.open();
+  assert.equal(ws.closes, 1, "not closed once open");
+  assert.deepEqual(ws.sent, [], "a left channel says nothing to the relay");
+
+  // an open one closes right away
+  road.join("bb".repeat(16), "a");
+  const ws2 = FakeWs.all[1];
+  ws2.open();
+  road.close();
+  assert.equal(ws2.closes, 1);
+  assert.equal(FakeWs.all.length, 2, "no reconnect after leave or close");
 });
